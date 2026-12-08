@@ -13,7 +13,7 @@ from crypto.binance.user_stream import UserDataStream
 from crypto.orders.service import OrderService, RiskConfig
 from crypto.orders.fill_notifier import handle_user_stream_message
 
-from crypto.jobs import ReportState, FuturesReporterJob, PnlReporterJob, OkxPnlReporterJob, JobGroup, DrawdownGuard
+from crypto.jobs import ReportState, FuturesReporterJob, PnlReporterJob, OkxPnlReporterJob, JobGroup, FuturesDbJob, DrawdownGuard
 from crypto.okx.futures_market_api import OkxFuturesMarketApi
 from crypto.okx.futures_trader import OkxFuturesTrader
 
@@ -119,6 +119,10 @@ async def main():
         )
         await okx_pnl_job.start(cfg.telegram_chat_id)
     report_jobs = JobGroup(pnl_job, okx_pnl_job)
+
+    # (B-0.5) 선물 계좌 스냅샷/펀딩비 DB 저장 (1시간마다, 손익 분해용)
+    futures_db_job = FuturesDbJob(sources=[pnl_job, okx_pnl_job])
+    await futures_db_job.start()
 
     # (B-1) 드로우다운 가드
     drawdown_guard = DrawdownGuard(
@@ -256,6 +260,7 @@ async def main():
         await ohlcv_job.stop()
         await ohlcv_db_job.stop()
         await report_jobs.stop()
+        await futures_db_job.stop()
         await drawdown_guard.stop()
         await price_job.stop()
         await app.updater.stop()
