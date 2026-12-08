@@ -4,6 +4,7 @@ import asyncio
 from telegram import Bot
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from messenger_bot.telegram_commands import make_handlers, make_orders_handler, make_help_handler
+from messenger_bot.auth import install_auth_guard
 
 from crypto.config import load_config
 from crypto.binance.futures_market_api import BinanceFuturesMarketApi
@@ -53,6 +54,8 @@ async def main():
     
     # command listener (receive용)
     app = Application.builder().token(cfg.telegram_token).build()
+    # 모든 명령/메시지는 ALLOWED_USER_IDS 사용자만 (그 외는 응답 없이 차단)
+    install_auth_guard(app)
     start_cmd, stop_cmd = make_handlers(state, messenger)
 
     app.add_handler(CommandHandler("start", start_cmd))
