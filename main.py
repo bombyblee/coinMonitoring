@@ -16,6 +16,7 @@ from crypto.orders.fill_notifier import handle_user_stream_message
 from crypto.jobs import ReportState, FuturesReporterJob, PnlReporterJob, OkxPnlReporterJob, JobGroup, FuturesDbJob, DrawdownGuard
 from crypto.okx.futures_market_api import OkxFuturesMarketApi
 from crypto.okx.compat_trader import OkxCompatTrader
+from crypto.okx.http_client import OkxHttpClient
 from crypto.exchange_router import ExchangeRouter
 from crypto.market_data.position_watchlist import PositionWatchlistSync
 
@@ -194,10 +195,16 @@ async def main():
     await ohlcv_job.start()
     wl_handler = make_watchlist_handler(watchlist, ohlcv_job, autolist=autolist)
 
-    # (C-1) BTC/ETH/XRP 5분봉 로컬 DB 영구 저장 (watchlist와 무관하게 항상 동작)
+    # (C-1) 5분봉 로컬 DB 영구 저장 — 바이낸스·OKX 각각, /cex 선택과 무관하게 항상 동작
+    # 대상 = DB_OHLCV_SYMBOLS(기본 BTC/ETH/XRP) ∪ 워치리스트(보유 포지션 자동 추가분 포함)
     db_symbols = os.getenv("DB_OHLCV_SYMBOLS", ",".join(DEFAULT_SYMBOLS)).split(",")
     ohlcv_db = Ohlcv5mRepository()
-    ohlcv_db_job = Ohlcv5mDbJob(symbols=db_symbols, db=ohlcv_db)
+    ohlcv_db_job = Ohlcv5mDbJob(
+        symbols=db_symbols,
+        db=ohlcv_db,
+        watchlist=watchlist,
+        okx_http=OkxHttpClient(base_url=okx_base_url),
+    )
     await ohlcv_db_job.start()
 
     signal_executor = SignalExecutor(
