@@ -2,6 +2,8 @@ import asyncio
 from binance.um_futures import UMFutures
 
 class BinanceFuturesTrader:
+    exchange = "binance"
+
     def __init__(self, api_key: str, api_secret: str, base_url: str = "https://fapi.binance.com"):
         self.client = UMFutures(key=api_key, secret=api_secret, base_url=base_url)
 

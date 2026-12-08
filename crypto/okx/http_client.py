@@ -106,7 +106,15 @@ class OkxHttpClient:
                     if r.status_code >= 500 or r.status_code == 429:
                         r.raise_for_status()
                     # 4xx / 비즈니스 오류는 재시도하지 않음
-                    raise OkxApiError(code, payload.get("msg", r.text), path)
+                    msg = payload.get("msg", r.text)
+                    details = [
+                        f"{d.get('sCode')}: {d.get('sMsg')}"
+                        for d in (payload.get("data") or [])
+                        if isinstance(d, dict) and d.get("sMsg")
+                    ]
+                    if details:  # 주문 오류의 실제 사유는 data[].sMsg에 있음
+                        msg = f"{msg} ({'; '.join(details)})"
+                    raise OkxApiError(code, msg, path)
                 return payload.get("data", [])
             except OkxApiError:
                 raise
