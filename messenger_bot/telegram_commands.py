@@ -21,6 +21,8 @@ _HELP_TEXT = """\
   /stop       자동 리포트 중지
   /orders     현재 오픈 주문 조회
   /strategy   전략 현황 조회
+  /cex        현재 거래소 조회 · /cex okx · /cex binance 로 전환
+              (캔들·시그널·주문·TP/SL·close·/orders 가 선택한 거래소 기준)
   /help       이 도움말 표시
 
 ──────────────────────────
@@ -35,7 +37,7 @@ _HELP_TEXT = """\
 ──────────────────────────
 🎯 TP / SL 주문  (포지션 번호는 리포트 기준)
 
-  [가격 기준] → Binance 실주문 (Open Orders 표시)
+  [가격 기준] → 현재 거래소(/cex) 실주문 (Open Orders 표시)
   <번호> tp <가격> <티커>
     예) 1 tp 97000 btc
   <번호> sl <가격> <티커>

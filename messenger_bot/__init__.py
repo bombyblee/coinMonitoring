@@ -11,6 +11,7 @@ from .drawdown_commands import make_drawdown_handler
 from .close_commands import make_close_handler
 from .autolist_commands import make_autolist_handler
 from .liqtrap_commands import make_liqtrap_handler
+from .cex_commands import make_cex_cmd
 
 __all__ = [
     "TelegramBot",
@@ -27,4 +28,5 @@ __all__ = [
     "make_close_handler",
     "make_autolist_handler",
     "make_liqtrap_handler",
+    "make_cex_cmd",
 ]
