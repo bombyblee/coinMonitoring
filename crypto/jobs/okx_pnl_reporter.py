@@ -4,8 +4,9 @@ import asyncio
 import time
 
 from crypto.jobs.base import ReporterJobBase
-from crypto.jobs.pnl_reporter import build_pnl_report_text
-from crypto.okx.symbols import to_okx_swap
+from crypto.jobs.pnl_reporter import build_pnl_report_text, snapshot_to_live
+from crypto.jobs.replace_message import DailyReplacingPoster
+from crypto.okx.symbols import from_okx_inst, to_okx_swap
 
 
 class OkxPnlReporterJob(ReporterJobBase):
@@ -14,6 +15,7 @@ class OkxPnlReporterJob(ReporterJobBase):
     trader: OkxFuturesTrader, market_api: OkxFuturesMarketApi
     """
 
+    EXCHANGE = "okx"
     TITLE = "📊 Futures 상태 리포트 (OKX)"
 
     def __init__(self, trader, messenger, state, market_api=None):
@@ -22,6 +24,8 @@ class OkxPnlReporterJob(ReporterJobBase):
         self.market_api = market_api
         self._last_bill_ms = int(time.time() * 1000) - 48 * 60 * 60 * 1000
         self._cumulative_funding = 0.0
+        # 같은 날이면 이전 리포트를 지우고 새로 보냄
+        self._poster = DailyReplacingPoster(messenger, key="pnl_okx")
 
     def interval_sec(self) -> int:
         return int(getattr(self.state, "pnl_freq_sec", 600))
@@ -83,7 +87,10 @@ class OkxPnlReporterJob(ReporterJobBase):
 
         return dict(await asyncio.gather(*[_one(s) for s in symbols]))
 
-    async def _tick(self, chat_id: str) -> None:
+    async def collect_snapshot(self) -> dict:
+        """계좌 + 보유 포지션 스냅샷 (텔레그램 리포트 / DB 저장 공용, 바이낸스와 같은 키)."""
+        ts = int(time.time() * 1000)
+
         # 1) account summary (USDT 기준)
         usdt = await self.trader.get_usdt_balance()
         wallet = float(usdt.get("cashBal") or 0.0)      # 바이낸스 totalWalletBalance 대응
@@ -91,22 +98,9 @@ class OkxPnlReporterJob(ReporterJobBase):
         upnl = float(usdt.get("upl") or 0.0)
 
         # 2) positions — get_positions가 USDT 기준 공통 필드를 붙여서 반환
-        pos = await self.trader.get_positions()
-        live = []
-        for p in pos:
-            amt = p["position_amt"]  # 코인 수량, 숏 음수
-            if abs(amt) < 1e-12:
-                continue
-            live.append((
-                p["symbol"],
-                amt,
-                p["entry_price"] or 0.0,
-                p["unrealized_pnl"] or 0.0,
-                p.get("lever"),
-                p.get("liqPx") or "0",
-            ))
-        live.sort(key=lambda x: x[0])
-        symbols = [x[0] for x in live]
+        raw = [p for p in await self.trader.get_positions() if abs(p["position_amt"]) >= 1e-12]
+        raw.sort(key=lambda p: p["symbol"])
+        symbols = list(dict.fromkeys(p["symbol"] for p in raw))
 
         # 3) last prices + funding rates
         last_map, rate_map = await asyncio.gather(
@@ -114,18 +108,157 @@ class OkxPnlReporterJob(ReporterJobBase):
             self._fetch_funding_rates(symbols),
         )
 
-        # 4) 실제 지급된 funding fee 누적
+        positions = []
+        for p in raw:
+            sym = p["symbol"]
+            info = rate_map.get(sym, {"rate": 0.0, "interval_h": 8})
+            positions.append({
+                "symbol": sym,
+                "side": p["side"],
+                "position_amt": p["position_amt"],
+                "entry_price": p["entry_price"] or 0.0,
+                "mark_price": p["mark_price"],
+                "last_price": last_map.get(sym),
+                "unrealized_pnl": p["unrealized_pnl"] or 0.0,
+                "leverage": p["leverage"],
+                "liq_price": p["liq_price"],
+                "funding_rate": info["rate"],
+                "funding_interval_h": info["interval_h"],
+                "lev_display": p.get("lever"),
+                "liq_display": p.get("liqPx") or "0",
+            })
+
+        return {
+            "exchange": "okx",
+            "ts": ts,
+            "wallet": wallet,
+            "margin_bal": margin_bal,
+            "upnl": upnl,
+            "positions": positions,
+            "last_map": last_map,
+            "rate_map": rate_map,
+        }
+
+    async def _tick(self, chat_id: str) -> None:
+        snap = await self.collect_snapshot()
+
+        # 실제 지급된 funding fee 누적
         funding_delta = await self._fetch_funding_fee()
 
         text = build_pnl_report_text(
-            wallet=wallet,
-            margin_bal=margin_bal,
-            upnl=upnl,
+            wallet=snap["wallet"],
+            margin_bal=snap["margin_bal"],
+            upnl=snap["upnl"],
             cumulative_funding=self._cumulative_funding,
             funding_delta=funding_delta,
-            live=live,
-            last_map=last_map,
-            rate_map=rate_map,
+            live=snapshot_to_live(snap),
+            last_map=snap["last_map"],
+            rate_map=snap["rate_map"],
             title=self.TITLE,
         )
-        await self.messenger.post_message(chat_id, text)
+        await self._poster.post(chat_id, text)
+
+    # ---------- DB 적재용 (FuturesDbJob) ----------
+    def fetch_ledger(self, start_ms: int, end_ms: int) -> list[dict]:
+        """
+        트레이딩 계정 원장 전체 (/api/v5/account/bills-archive, 모든 type, 최대 약 3개월).
+        최신순으로 오므로 after=billId 로 과거 방향 페이지네이션.
+        """
+        out: list[dict] = []
+        after = None
+        while True:
+            params = {"begin": start_ms, "end": end_ms, "limit": 100}
+            if after:
+                params["after"] = after
+            rows = self.trader.client.get("/api/v5/account/bills-archive", params=params, signed=True)
+            for r in rows:
+                out.extend(_okx_bill_to_ledger(r))
+            if len(rows) < 100:
+                break
+            after = rows[-1]["billId"]
+            time.sleep(0.5)  # bills-archive rate limit (5회/2초)
+        return out
+
+    def fetch_funding_rate_history(self, symbol: str, start_ms: int) -> list[dict]:
+        """
+        페어의 과거 펀딩비율 (/api/v5/public/funding-rate-history, 최대 약 3개월).
+        최신순으로 오므로 after=fundingTime 으로 과거 방향 페이지네이션.
+        """
+        inst_id = to_okx_swap(symbol)
+        out: list[dict] = []
+        after = None
+        while True:
+            params = {"instId": inst_id, "limit": 400}
+            if after:
+                params["after"] = after
+            rows = self.trader.client.get("/api/v5/public/funding-rate-history", params=params)
+            stop = False
+            for r in rows:
+                ft = int(r["fundingTime"])
+                if ft < start_ms:
+                    stop = True
+                    break
+                out.append({
+                    "funding_time": ft,
+                    "funding_rate": float(r.get("fundingRate") or 0.0),
+                    "realized_rate": float(r["realizedRate"]) if r.get("realizedRate") else None,
+                    "mark_price": None,
+                })
+            if stop or len(rows) < 400:
+                break
+            after = rows[-1]["fundingTime"]
+            time.sleep(0.2)
+        out.reverse()  # 오래된 순
+        return out
+
+
+# okx bill type → category (거래성 type은 pnl/fee로 분리하므로 여기엔 비거래 type만)
+_OKX_TRANSFER_TYPES = {"1", "6", "12", "15", "32"}  # 이체, 증거금 이체, 전략 이체, quick margin, 포지션 이동
+_OKX_FUNDING_TYPE = "8"
+
+
+def _okx_bill_to_ledger(r: dict) -> list[dict]:
+    """
+    OKX bill 1건 → ledger 행 목록.
+    - type 8 (펀딩비): pnl 칸에 펀딩비가 들어 있으므로 balChg 전체를 FUNDING_FEE로
+    - 이체 type: balChg 전체를 TRANSFER로
+    - 그 외 (체결, 청산, ADL, 정산 등): pnl → REALIZED_PNL, fee → COMMISSION,
+      나머지(balChg - pnl - fee)는
+        · 파생(SWAP/FUTURES/OPTION): 격리마진 증거금 이동 → MARGIN_MOVE (eq 불변, 손익 아님)
+        · 현물(SPOT): 매수/매도 대금 → CONVERSION (USDT↔코인 전환, 손익 아님)
+        · 그 외: OTHER
+    """
+    bill_id = str(r["billId"])
+    btype = str(r.get("type", ""))
+    raw_type = f"{btype}:{r.get('subType', '')}"
+    base = {
+        "ts": int(r["ts"]),
+        "symbol": from_okx_inst(r["instId"]) if r.get("instId") else "",
+        "raw_type": raw_type,
+        "asset": r.get("ccy"),
+    }
+    bal_chg = float(r.get("balChg") or 0.0)
+
+    if btype == _OKX_FUNDING_TYPE:
+        return [{**base, "entry_id": f"{bill_id}:bal", "category": "FUNDING_FEE", "amount": bal_chg}]
+    if btype in _OKX_TRANSFER_TYPES:
+        return [{**base, "entry_id": f"{bill_id}:bal", "category": "TRANSFER", "amount": bal_chg}]
+
+    pnl = float(r.get("pnl") or 0.0)
+    fee = float(r.get("fee") or 0.0)
+    rows = []
+    if pnl:
+        rows.append({**base, "entry_id": f"{bill_id}:pnl", "category": "REALIZED_PNL", "amount": pnl})
+    if fee:
+        rows.append({**base, "entry_id": f"{bill_id}:fee", "category": "COMMISSION", "amount": fee})
+    rest = bal_chg - pnl - fee
+    if abs(rest) > 1e-12 or not rows:
+        inst_type = r.get("instType", "")
+        if inst_type in ("SWAP", "FUTURES", "OPTION"):
+            category = "MARGIN_MOVE"
+        elif inst_type == "SPOT":
+            category = "CONVERSION"
+        else:
+            category = "OTHER"
+        rows.append({**base, "entry_id": f"{bill_id}:bal", "category": category, "amount": rest})
+    return rows

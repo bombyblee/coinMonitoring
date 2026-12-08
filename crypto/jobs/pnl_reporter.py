@@ -2,12 +2,17 @@
 from __future__ import annotations
 import asyncio, time
 from crypto.jobs.base import ReporterJobBase
+from crypto.jobs.replace_message import DailyReplacingPoster
 
 class PnlReporterJob(ReporterJobBase):
+    EXCHANGE = "binance"
+
     def __init__(self, trader, messenger, state, market_api=None):
         super().__init__(messenger=messenger, state=state)
         self.trader = trader
         self.market_api = market_api
+        # 같은 날이면 이전 리포트를 지우고 새로 보냄
+        self._poster = DailyReplacingPoster(messenger, key="pnl_binance")
         self._last_income_ms = int(time.time() * 1000) - 48 * 60 * 60 * 1000
         self._cumulative_funding = 0.0
         self._funding_interval_cache: dict[str, int] = {}  # symbol → fundingIntervalHours
@@ -83,13 +88,20 @@ class PnlReporterJob(ReporterJobBase):
                 r = await asyncio.to_thread(self.trader.client.mark_price, symbol=sym)
                 rate = float(r.get("lastFundingRate", 0.0))
                 interval_h = await asyncio.to_thread(self._get_interval_h, sym)
-                return sym, {"rate": rate, "interval_h": interval_h}
+                mark = float(r["markPrice"]) if r.get("markPrice") else None
+                return sym, {"rate": rate, "interval_h": interval_h, "mark": mark}
             except Exception:
                 return sym, {"rate": 0.0, "interval_h": 8}
         pairs = await asyncio.gather(*[_one(s) for s in symbols])
         return dict(pairs)
 
-    async def _tick(self, chat_id: str) -> None:
+    async def collect_snapshot(self) -> dict:
+        """
+        계좌 + 보유 포지션 스냅샷 (텔레그램 리포트 / DB 저장 공용).
+        positions 항목은 거래소 공통 키를 사용한다 (OkxPnlReporterJob.collect_snapshot과 동일).
+        """
+        ts = int(time.time() * 1000)
+
         # 1) account summary
         acc = await asyncio.to_thread(self.trader.client.account)
         wallet = float(acc.get("totalWalletBalance", 0.0))
@@ -98,21 +110,9 @@ class PnlReporterJob(ReporterJobBase):
 
         # 2) positions (non-zero only)
         pos = await asyncio.to_thread(self.trader.client.get_position_risk)
-        live = []
-        symbols = []
-        for p in pos:
-            amt = float(p.get("positionAmt", 0.0))
-            if abs(amt) < 1e-12:
-                continue
-            sym = p["symbol"]
-            entry = float(p.get("entryPrice", 0.0))
-            u = float(p.get("unRealizedProfit", 0.0))
-            lev = p.get("leverage")
-            liq = p.get("liquidationPrice")
-            live.append((sym, amt, entry, u, lev, liq))
-            symbols.append(sym)
-        live.sort(key=lambda x: x[0])  # 심볼명 알파벳 고정 정렬
-        symbols = [x[0] for x in live]
+        raw = [p for p in pos if abs(float(p.get("positionAmt", 0.0))) >= 1e-12]
+        raw.sort(key=lambda p: p["symbol"])  # 심볼명 알파벳 고정 정렬
+        symbols = list(dict.fromkeys(p["symbol"] for p in raw))
 
         # 3) last prices + funding rates
         last_map, rate_map = await asyncio.gather(
@@ -120,21 +120,140 @@ class PnlReporterJob(ReporterJobBase):
             self._fetch_funding_rates(symbols),
         )
 
-        # 4) 실제 지급된 funding fee 누적
+        positions = []
+        for p in raw:
+            sym = p["symbol"]
+            amt = float(p.get("positionAmt", 0.0))
+            info = rate_map.get(sym, {"rate": 0.0, "interval_h": 8})
+            mark = float(p["markPrice"]) if p.get("markPrice") else info.get("mark")
+            positions.append({
+                "symbol": sym,
+                "side": "LONG" if amt > 0 else "SHORT",
+                "position_amt": amt,
+                "entry_price": float(p.get("entryPrice", 0.0)),
+                "mark_price": mark,
+                "last_price": last_map.get(sym),
+                "unrealized_pnl": float(p.get("unRealizedProfit", 0.0)),
+                "leverage": _to_float(p.get("leverage")),
+                "liq_price": _to_float(p.get("liquidationPrice")),
+                "funding_rate": info["rate"],
+                "funding_interval_h": info["interval_h"],
+                # 텔레그램 표시용 원본 문자열 (기존 포맷 유지)
+                "lev_display": p.get("leverage"),
+                "liq_display": p.get("liquidationPrice"),
+            })
+
+        return {
+            "exchange": "binance",
+            "ts": ts,
+            "wallet": wallet,
+            "margin_bal": margin_bal,
+            "upnl": upnl,
+            "positions": positions,
+            "last_map": last_map,
+            "rate_map": rate_map,
+        }
+
+    async def _tick(self, chat_id: str) -> None:
+        snap = await self.collect_snapshot()
+
+        # 실제 지급된 funding fee 누적
         funding_delta = await self._fetch_funding_fee(symbol=None)
 
         text = build_pnl_report_text(
-            wallet=wallet,
-            margin_bal=margin_bal,
-            upnl=upnl,
+            wallet=snap["wallet"],
+            margin_bal=snap["margin_bal"],
+            upnl=snap["upnl"],
             cumulative_funding=self._cumulative_funding,
             funding_delta=funding_delta,
-            live=live,
-            last_map=last_map,
-            rate_map=rate_map,
+            live=snapshot_to_live(snap),
+            last_map=snap["last_map"],
+            rate_map=snap["rate_map"],
         )
+        await self._poster.post(chat_id, text)
 
-        await self.messenger.post_message(chat_id, text)
+    # ---------- DB 적재용 (FuturesDbJob) ----------
+    def fetch_ledger(self, start_ms: int, end_ms: int) -> list[dict]:
+        """
+        계좌 원장 전체 (/fapi/v1/income, 모든 incomeType, 최대 약 3개월).
+        같은 체결의 REALIZED_PNL/COMMISSION이 tranId를 공유하므로 entry_id = '유형:tranId'.
+        """
+        out: list[dict] = []
+        cur = start_ms
+        while cur < end_ms:
+            rows = self.trader.client.get_income_history(startTime=cur, endTime=end_ms, limit=1000)
+            for r in rows:
+                raw_type = r.get("incomeType", "")
+                out.append({
+                    "entry_id": f"{raw_type}:{r.get('tranId')}",
+                    "ts": int(r["time"]),
+                    "symbol": r.get("symbol") or "",
+                    "category": _BINANCE_CATEGORY.get(raw_type, "OTHER"),
+                    "raw_type": raw_type,
+                    "amount": float(r.get("income", 0.0)),
+                    "asset": r.get("asset"),
+                })
+            if len(rows) < 1000:
+                break
+            # 같은 ms에 여러 건이 걸칠 수 있으므로 마지막 시각부터 다시 조회 (중복은 PK로 제거)
+            nxt = max(int(r["time"]) for r in rows)
+            cur = nxt if nxt > cur else nxt + 1
+        return out
+
+    def fetch_funding_rate_history(self, symbol: str, start_ms: int) -> list[dict]:
+        """페어의 과거 펀딩비율 (/fapi/v1/fundingRate, 오래된 순)."""
+        out: list[dict] = []
+        cur = start_ms
+        while True:
+            rows = self.trader.client.funding_rate(symbol=symbol, startTime=cur, limit=1000)
+            for r in rows:
+                out.append({
+                    "funding_time": int(r["fundingTime"]),
+                    "funding_rate": float(r["fundingRate"]),
+                    "realized_rate": None,
+                    "mark_price": _to_float(r.get("markPrice")),
+                })
+            if len(rows) < 1000:
+                break
+            cur = int(rows[-1]["fundingTime"]) + 1
+        return out
+
+
+# binance incomeType → account_ledger.category (나머지는 OTHER)
+_BINANCE_CATEGORY = {
+    "FUNDING_FEE": "FUNDING_FEE",
+    "SPECIAL_FUNDING_FEE": "FUNDING_FEE",
+    "REALIZED_PNL": "REALIZED_PNL",
+    "COMMISSION": "COMMISSION",
+    "TRANSFER": "TRANSFER",
+    "INTERNAL_TRANSFER": "TRANSFER",
+    "CROSS_COLLATERAL_TRANSFER": "TRANSFER",
+    "STRATEGY_UMFUTURES_TRANSFER": "TRANSFER",
+    "COIN_SWAP_DEPOSIT": "TRANSFER",
+    "COIN_SWAP_WITHDRAW": "TRANSFER",
+}
+
+
+def _to_float(v):
+    try:
+        return float(v) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def snapshot_to_live(snap: dict) -> list[tuple]:
+    """collect_snapshot 결과 → build_pnl_report_text의 live 튜플 목록."""
+    return [
+        (
+            p["symbol"],
+            p["position_amt"],
+            p["entry_price"],
+            p["unrealized_pnl"],
+            p["lev_display"],
+            p["liq_display"],
+        )
+        for p in snap["positions"]
+    ]
 
 
 def build_pnl_report_text(
