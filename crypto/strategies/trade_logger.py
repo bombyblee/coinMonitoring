@@ -45,6 +45,7 @@ class TradeRecord:
     gross_pnl:    Optional[float]   = None
     fee:          Optional[float]   = None
     net_pnl:      Optional[float]   = None
+    exchange:     str               = "binance"  # 진입한 거래소 (/cex)
 
 
 # ── TradeLogger ───────────────────────────────────────────────────────────────
@@ -107,6 +108,7 @@ class TradeLogger:
             sl_mult       = signal.sl_mult,
             signal_reason = signal.reason,
             status        = "OPEN",
+            exchange      = getattr(self.trader, "exchange", "binance"),
         )
         self._open[signal.symbol] = record
         self._records.append(record)
@@ -136,7 +138,12 @@ class TradeLogger:
         """
         start_ms = int(record.entry_time.timestamp() * 1000) + 500  # 진입 시각 +0.5s
         try:
-            trades = await self.trader.get_user_trades(symbol=symbol, start_time=start_ms)
+            # 진입했던 거래소에서 조회 (/cex 전환 후에도 정확히 추적)
+            trader = (
+                self.trader.for_exchange(record.exchange)
+                if hasattr(self.trader, "for_exchange") else self.trader
+            )
+            trades = await trader.get_user_trades(symbol=symbol, start_time=start_ms)
         except Exception as e:
             logger.warning("TradeLogger: userTrades poll failed [%s]: %s", symbol, e)
             return
@@ -254,6 +261,7 @@ class TradeLogger:
 def _to_row(r: TradeRecord) -> dict:
     return {
         "record_id":    r.record_id,
+        "exchange":     r.exchange,
         "status":       r.status,
         "symbol":       r.symbol,
         "direction":    r.direction,

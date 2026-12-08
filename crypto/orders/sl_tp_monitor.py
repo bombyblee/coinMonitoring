@@ -83,8 +83,9 @@ class SlTpMonitor:
             resp = await self.trader.new_stop_loss_order(symbol, close_side, stop_price)
 
         order_id = resp.get("algoId") or resp.get("orderId", "?")
+        ex_name = getattr(self.trader, "exchange", "binance").upper()
         return (
-            f"✅ {intent.direction} 주문 전송 (Binance)\n"
+            f"✅ {intent.direction} 주문 전송 ({ex_name})\n"
             f"포지션: #{intent.pos_index} {symbol} ({pos_side})\n"
             f"entry={entry}  현재 uPnL={upnl:.2f} USDT\n"
             f"기준: {basis_desc}\n"

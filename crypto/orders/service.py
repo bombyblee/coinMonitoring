@@ -16,12 +16,14 @@ class OrderService:
         self._rules_cache = {}  # symbol -> SymbolRules
 
     async def _get_rules(self, symbol: str):
-        if symbol in self._rules_cache:
-            return self._rules_cache[symbol]
+        # 거래소마다 수량 단위가 다르므로 (거래소, 심볼) 단위로 캐시 (/cex 전환 대응)
+        key = (getattr(self.trader, "exchange", "binance"), symbol)
+        if key in self._rules_cache:
+            return self._rules_cache[key]
         # exchange_info는 크니까 한 번만 가져오고 parsing해도 됨.
         # 여기서는 간단히 client로부터 직접 load(내부에서 exchange_info 호출)
         rules = load_symbol_rules(self.trader.client, symbol)  # sync call inside (괜찮: 초기 1회)
-        self._rules_cache[symbol] = rules
+        self._rules_cache[key] = rules
         return rules
 
     async def _calc_qty(self, intent: OrderIntent) -> float:

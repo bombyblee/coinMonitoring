@@ -31,6 +31,7 @@ class DrawdownGuard:
         self.threshold_usdt = threshold_usdt
         self.poll_interval  = poll_interval
         self.state          = state
+        self._ex            = getattr(trader, "exchange", "binance").upper()
 
         self._initial_margin: Optional[float] = None
         self._triggered = False
@@ -44,11 +45,11 @@ class DrawdownGuard:
         acc = await asyncio.to_thread(self.trader.client.account)
         self._initial_margin = float(acc.get("totalMarginBalance", 0.0))
         logger.info(
-            "DrawdownGuard started — initial_margin=%.2f USDT  threshold=%.2f USDT",
-            self._initial_margin, self.threshold_usdt,
+            "DrawdownGuard[%s] started — initial_margin=%.2f USDT  threshold=%.2f USDT",
+            self._ex, self._initial_margin, self.threshold_usdt,
         )
         self._stop.clear()
-        self._task = asyncio.create_task(self._run(), name="drawdown_guard")
+        self._task = asyncio.create_task(self._run(), name=f"drawdown_guard_{self._ex.lower()}")
 
     async def stop(self) -> None:
         self._stop.set()
@@ -122,7 +123,7 @@ class DrawdownGuard:
 
         # Telegram 알림
         lines = [
-            "🚨 드로우다운 가드 발동 — 전체 포지션 강제 청산",
+            f"🚨 [{self._ex}] 드로우다운 가드 발동 — 전체 포지션 강제 청산",
             f"시작 마진:  {self._initial_margin:.2f} USDT",
             f"현재 마진:  {current_margin:.2f} USDT",
             f"감소폭:    -{drawdown:.2f} USDT  (기준: -{self.threshold_usdt:.0f} USDT)",

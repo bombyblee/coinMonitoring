@@ -104,6 +104,7 @@ class SwingMonitor:
     direction: str       # "LONG" or "SHORT"
     entry: float
     sl_algo_id: Any
+    exchange: str = "binance"   # 진입한 거래소 — 같은 거래소 데이터일 때만 반전 체크
 
 
 class SignalExecutor:
@@ -149,6 +150,8 @@ class SignalExecutor:
         record = self.trade_logger._open.get(symbol)
         if record is None or record.direction != direction:
             return 0.0
+        if getattr(record, "exchange", "binance") != getattr(self.trader, "exchange", "binance"):
+            return 0.0  # 다른 거래소 포지션은 add 판단/상한에 포함하지 않음
         return record.usdt_size
 
     async def get_conflicting_position(self, symbol: str, signal_direction: str) -> str | None:
@@ -170,6 +173,12 @@ class SignalExecutor:
         except Exception:
             pass
         return None
+
+    def clear_pending(self) -> int:
+        """대기 시그널 전부 폐기 (/cex 전환 시 — 이전 거래소 데이터로 만든 시그널)."""
+        n = len(self._pending)
+        self._pending.clear()
+        return n
 
     # ── 시그널 등록 (StrategyRunner가 호출) ──────────────────────────────────
 
@@ -306,6 +315,7 @@ class SignalExecutor:
             direction=direction,
             entry=avg_price,
             sl_algo_id=sl_id,
+            exchange=getattr(self.trader, "exchange", "binance"),
         ))
         return (
             f"✅ {direction} 스윙 진입{reverse_tag} [{signal.strategy}]\n"
@@ -321,7 +331,11 @@ class SignalExecutor:
             return
 
         remaining = []
+        active_ex = getattr(self.trader, "exchange", "binance")
         for sw in self._swings:
+            if sw.exchange != active_ex:
+                remaining.append(sw)  # 다른 거래소 데이터로는 판단하지 않음 (해당 거래소로 돌아오면 재개)
+                continue
             df = self.store.get(sw.symbol)
             if df is None or len(df) < 2:
                 remaining.append(sw)
