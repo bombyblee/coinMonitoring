@@ -4,8 +4,18 @@ import os
 from typing import Optional
 
 import duckdb
+import pandas as pd
 
 from .ohlcv_db import DEFAULT_DB_PATH
+
+
+def _bulk_upsert(conn: duckdb.DuckDBPyConnection, df: pd.DataFrame, sql: str) -> None:
+    """DataFrame을 new_rows로 등록해 한 번에 INSERT ... SELECT (executemany는 행마다 처리돼 매우 느림)."""
+    conn.register("new_rows", df)
+    try:
+        conn.execute(sql)
+    finally:
+        conn.unregister("new_rows")
 
 # account_ledger.category 값
 FUNDING_FEE = "FUNDING_FEE"
@@ -178,23 +188,27 @@ class FuturesAccountRepository:
             return 0
         conn = self._connect()
         try:
-            conn.executemany(
-                """
-                INSERT INTO account_ledger (exchange, entry_id, ts, symbol, category, raw_type, amount, asset)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (exchange, entry_id) DO UPDATE SET
-                    ts=excluded.ts, symbol=excluded.symbol, category=excluded.category,
-                    raw_type=excluded.raw_type, amount=excluded.amount, asset=excluded.asset
-                """,
+            df = pd.DataFrame(
                 [
                     (exchange, r["entry_id"], r["ts"], r.get("symbol") or "", r["category"],
                      r.get("raw_type"), r["amount"], r.get("asset"))
                     for r in rows
                 ],
+                columns=["exchange", "entry_id", "ts", "symbol", "category", "raw_type", "amount", "asset"],
+            ).drop_duplicates(subset=["exchange", "entry_id"], keep="last")
+            _bulk_upsert(
+                conn, df,
+                """
+                INSERT INTO account_ledger (exchange, entry_id, ts, symbol, category, raw_type, amount, asset)
+                SELECT exchange, entry_id, ts, symbol, category, raw_type, amount, asset FROM new_rows
+                ON CONFLICT (exchange, entry_id) DO UPDATE SET
+                    ts=excluded.ts, symbol=excluded.symbol, category=excluded.category,
+                    raw_type=excluded.raw_type, amount=excluded.amount, asset=excluded.asset
+                """,
             )
         finally:
             conn.close()
-        return len(rows)
+        return len(df)
 
     # ---------- funding rates ----------
     def latest_funding_time(self, exchange: str, symbol: str) -> Optional[int]:
@@ -213,20 +227,24 @@ class FuturesAccountRepository:
             return 0
         conn = self._connect()
         try:
-            conn.executemany(
+            df = pd.DataFrame(
+                [
+                    (exchange, symbol, r["funding_time"], r["funding_rate"], r["realized_rate"], r["mark_price"])
+                    for r in rows
+                ],
+                columns=["exchange", "symbol", "funding_time", "funding_rate", "realized_rate", "mark_price"],
+            ).drop_duplicates(subset=["exchange", "symbol", "funding_time"], keep="last")
+            _bulk_upsert(
+                conn, df,
                 """
                 INSERT INTO funding_rate_history
                     (exchange, symbol, funding_time, funding_rate, realized_rate, mark_price)
-                VALUES (?, ?, ?, ?, ?, ?)
+                SELECT exchange, symbol, funding_time, funding_rate, realized_rate, mark_price FROM new_rows
                 ON CONFLICT (exchange, symbol, funding_time) DO UPDATE SET
                     funding_rate=excluded.funding_rate,
                     realized_rate=excluded.realized_rate,
                     mark_price=excluded.mark_price
                 """,
-                [
-                    (exchange, symbol, r["funding_time"], r["funding_rate"], r["realized_rate"], r["mark_price"])
-                    for r in rows
-                ],
             )
         finally:
             conn.close()
