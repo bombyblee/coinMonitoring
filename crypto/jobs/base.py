@@ -60,3 +60,18 @@ class ReporterJobBase:
                     pass
 
             await asyncio.sleep(self.interval_sec())
+
+
+class JobGroup:
+    """여러 리포트 잡을 하나처럼 start/stop (예: freq 변경 시 바이낸스+OKX 동시 재시작)."""
+
+    def __init__(self, *jobs):
+        self.jobs = [j for j in jobs if j is not None]
+
+    async def start(self, chat_id: str):
+        for j in self.jobs:
+            await j.start(chat_id)
+
+    async def stop(self):
+        for j in self.jobs:
+            await j.stop()

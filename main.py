@@ -13,7 +13,9 @@ from crypto.binance.user_stream import UserDataStream
 from crypto.orders.service import OrderService, RiskConfig
 from crypto.orders.fill_notifier import handle_user_stream_message
 
-from crypto.jobs import ReportState, FuturesReporterJob, PnlReporterJob, DrawdownGuard
+from crypto.jobs import ReportState, FuturesReporterJob, PnlReporterJob, OkxPnlReporterJob, JobGroup, DrawdownGuard
+from crypto.okx.futures_market_api import OkxFuturesMarketApi
+from crypto.okx.futures_trader import OkxFuturesTrader
 
 from messenger_bot import (
     TelegramBot,
@@ -98,6 +100,26 @@ async def main():
     )
     await pnl_job.start(cfg.telegram_chat_id)
 
+    # (B-0) OKX 선물 계좌 리포트 (OKX_API_KEY가 있을 때만, 바이낸스와 같은 포맷/주기)
+    okx_pnl_job = None
+    if os.getenv("OKX_API_KEY"):
+        okx_base_url = os.getenv("OKX_BASE_URL", "https://www.okx.com")
+        okx_trader = OkxFuturesTrader(
+            api_key=os.getenv("OKX_API_KEY"),
+            api_secret=os.getenv("OKX_API_SECRET"),
+            passphrase=os.getenv("OKX_API_PASSPHRASE"),
+            base_url=okx_base_url,
+            simulated=os.getenv("OKX_SIMULATED", "0") == "1",
+        )
+        okx_pnl_job = OkxPnlReporterJob(
+            trader=okx_trader,
+            messenger=messenger,
+            state=state,
+            market_api=OkxFuturesMarketApi(base_url=okx_base_url),
+        )
+        await okx_pnl_job.start(cfg.telegram_chat_id)
+    report_jobs = JobGroup(pnl_job, okx_pnl_job)
+
     # (B-1) 드로우다운 가드
     drawdown_guard = DrawdownGuard(
         trader=trader,
@@ -116,7 +138,7 @@ async def main():
     freq_handler = make_freq_text_handler(
         state=state,
         price_job=None,  # price_job은 안씀
-        pnl_job=pnl_job,
+        pnl_job=report_jobs,  # 바이낸스 + OKX 리포트 주기 동시 변경
         messenger=messenger,
         chat_id_getter=lambda u: str(u.effective_chat.id),
     )
@@ -233,7 +255,7 @@ async def main():
         await strategy_runner.stop()
         await ohlcv_job.stop()
         await ohlcv_db_job.stop()
-        await pnl_job.stop()
+        await report_jobs.stop()
         await drawdown_guard.stop()
         await price_job.stop()
         await app.updater.stop()
