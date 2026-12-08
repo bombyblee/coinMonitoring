@@ -123,48 +123,81 @@ class PnlReporterJob(ReporterJobBase):
         # 4) 실제 지급된 funding fee 누적
         funding_delta = await self._fetch_funding_fee(symbol=None)
 
-        # 5) 시간당 펀딩 비용 합산
-        hourly_usdt = 0.0
-        hourly_pct = 0.0
-        for sym, amt, entry, u, lev, liq in live:
+        text = build_pnl_report_text(
+            wallet=wallet,
+            margin_bal=margin_bal,
+            upnl=upnl,
+            cumulative_funding=self._cumulative_funding,
+            funding_delta=funding_delta,
+            live=live,
+            last_map=last_map,
+            rate_map=rate_map,
+        )
+
+        await self.messenger.post_message(chat_id, text)
+
+
+def build_pnl_report_text(
+    *,
+    wallet: float,
+    margin_bal: float,
+    upnl: float,
+    cumulative_funding: float,
+    funding_delta: float,
+    live: list[tuple],
+    last_map: dict[str, float],
+    rate_map: dict[str, dict],
+    title: str = "📊 Futures 상태 리포트",
+) -> str:
+    """
+    선물 계좌 스냅샷 메시지 (바이낸스/OKX 공용 포맷).
+    live: [(symbol, amt(코인 수량, 숏 음수), entry, uPnL, lev, liq), ...]  심볼 정렬된 상태로 전달
+    rate_map: symbol -> {"rate": 펀딩비, "interval_h": 펀딩 주기(시간)}
+    """
+    symbols = [x[0] for x in live]
+
+    # 5) 시간당 펀딩 비용 합산
+    hourly_usdt = 0.0
+    hourly_pct = 0.0
+    for sym, amt, entry, u, lev, liq in live:
+        last = last_map.get(sym)
+        ref_price = last if (last and last == last) else entry
+        notional = abs(amt) * ref_price
+        info = rate_map.get(sym, {"rate": 0.0, "interval_h": 8})
+        rate_per_h = info["rate"] / info["interval_h"]
+        direction = 1 if amt > 0 else -1          # LONG=지불, SHORT=수취
+        hourly_usdt += notional * rate_per_h * direction
+        hourly_pct  += rate_per_h * direction * 100
+
+    funding_str = f"funding  누적={cumulative_funding:+.4f} USDT"
+    if funding_delta != 0.0:
+        funding_str += f"  (Δ{funding_delta:+.4f})"
+    if symbols:
+        funding_str += f"\n         시간당  {hourly_pct:+.4f}%/h  ≈ {hourly_usdt:+.4f} USDT/h"
+
+    lines = [
+        title,
+        f"wallet={wallet:.2f}  marginBal={margin_bal:.2f}  uPnL={upnl:.2f}",
+        funding_str,
+    ]
+
+    if not live:
+        lines.append("positions: (none)")
+    else:
+        lines.append("positions:")
+        for i, (sym, amt, entry, u, lev, liq) in enumerate(live, start=1):
             last = last_map.get(sym)
-            ref_price = last if (last and last == last) else entry
-            notional = abs(amt) * ref_price
+            if last is None or (isinstance(last, float) and last != last):
+                last_str = "?"
+                ref_price = entry
+            else:
+                last_str = f"{last}"
+                ref_price = last
+            amt_usdt = amt * ref_price
             info = rate_map.get(sym, {"rate": 0.0, "interval_h": 8})
-            rate_per_h = info["rate"] / info["interval_h"]
-            direction = 1 if amt > 0 else -1          # LONG=지불, SHORT=수취
-            hourly_usdt += notional * rate_per_h * direction
-            hourly_pct  += rate_per_h * direction * 100
+            rate_str = f"{info['rate']*100:+.4f}%/{info['interval_h']}h"
+            lines.append(
+                f"{i}. {sym} amt={amt_usdt:.2f}U entry={entry} last={last_str} uPnL={u:.2f} lev={lev} liq={liq} fr={rate_str}"
+            )
 
-        funding_str = f"funding  누적={self._cumulative_funding:+.4f} USDT"
-        if funding_delta != 0.0:
-            funding_str += f"  (Δ{funding_delta:+.4f})"
-        if symbols:
-            funding_str += f"\n         시간당  {hourly_pct:+.4f}%/h  ≈ {hourly_usdt:+.4f} USDT/h"
-
-        lines = [
-            "📊 Futures 상태 리포트",
-            f"wallet={wallet:.2f}  marginBal={margin_bal:.2f}  uPnL={upnl:.2f}",
-            funding_str,
-        ]
-
-        if not live:
-            lines.append("positions: (none)")
-        else:
-            lines.append("positions:")
-            for i, (sym, amt, entry, u, lev, liq) in enumerate(live, start=1):
-                last = last_map.get(sym)
-                if last is None or (isinstance(last, float) and last != last):
-                    last_str = "?"
-                    ref_price = entry
-                else:
-                    last_str = f"{last}"
-                    ref_price = last
-                amt_usdt = amt * ref_price
-                info = rate_map.get(sym, {"rate": 0.0, "interval_h": 8})
-                rate_str = f"{info['rate']*100:+.4f}%/{info['interval_h']}h"
-                lines.append(
-                    f"{i}. {sym} amt={amt_usdt:.2f}U entry={entry} last={last_str} uPnL={u:.2f} lev={lev} liq={liq} fr={rate_str}"
-                )
-
-        await self.messenger.post_message(chat_id, "\n".join(lines))
+    return "\n".join(lines)
